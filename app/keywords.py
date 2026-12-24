@@ -1,4 +1,4 @@
-"""Keyword ideas (free, YouTube autocomplete) and keyword scoring (~102 API units).
+"""Keyword ideas (free, YouTube autocomplete) and keyword scoring (1 search each).
 
 Scores are relative, 0-100, and every input is returned so the UI can show the working:
   demand       how many views the top results pull per day right now
@@ -95,7 +95,7 @@ def _scale(x, lo, hi):
 
 
 def analyze(keyword, region=None, language=None, log=print):
-    """One search (100) + videos (1) + channels (1) = ~102 units. Cached for 6 h."""
+    """1 search + 2 units. Cached for 6 h."""
     log(f"Searching YouTube for {keyword!r}…")
     res = ytapi.search(keyword, order="relevance", region=region, language=language)
     ids = [it["id"]["videoId"] for it in res.get("items", []) if it.get("id", {}).get("videoId")]

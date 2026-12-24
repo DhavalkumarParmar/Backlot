@@ -2,8 +2,11 @@
 
 outlier score = video views / median views of the same channel's recent uploads
 of the same format (Shorts vs long), excluding the video itself and uploads under
-7 days old. Channel upload lists come from yt-dlp (no quota); their stats come from
+7 days old. Their stats come from
 videos.list (1 unit per 50 videos).
+
+With an API key the upload lists come from the official API (1 unit per channel). yt-dlp is
+only the fallback.
 
 Flags tell the user when a score is weak:
   early         video is under 7 days old: still collecting views, compare views/hour
@@ -25,6 +28,8 @@ SHORT_MAX = 180          # seconds; Shorts can be up to 3 minutes
 BASELINE_N = 30          # recent uploads per format used for the median
 LIST_N = 45              # IDs pulled per channel tab (some get excluded)
 MIN_AGE_DAYS = 7
+
+
 class _Quiet:
     def debug(self, m): pass
     def info(self, m): pass
@@ -43,11 +48,21 @@ def fmt_of(v):
 
 
 def list_tab(channel_id, fmt):
-    """Recent video IDs from a channel's Videos or Shorts tab. Free (yt-dlp), cached 3 days."""
+    """Recent video IDs of one format from a channel. 1 API unit, or free through yt-dlp."""
     key = f"tab:{channel_id}:{fmt}"
     hit = ytapi.STORE.get(key, 3 * 86400)
     if hit is not None:
         return hit
+    if ytapi.has_key():
+        try:
+            return ytapi.uploads(channel_id, LIST_N, "UUSH" if fmt == "short" else "UULF")
+        except ytapi.ApiError as e:
+            if e.reason in ("quotaExceeded", "keyInvalid", "network"):
+                raise
+            try:   # no such shelf: read the full upload list instead
+                return ytapi.uploads(channel_id, 100)
+            except ytapi.ApiError:
+                return []
     tab = "shorts" if fmt == "short" else "videos"
     try:
         with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
@@ -63,7 +78,7 @@ def list_tab(channel_id, fmt):
 def baselines(pairs, log=print, progress=None):
     """pairs: set of (channel_id, fmt). Returns {(cid, fmt): [video dicts]}."""
     pairs = list(pairs)
-    log(f"Listing recent uploads for {len(pairs)} channel/format baselines (free)…")
+    log(f"Listing recent uploads for {len(pairs)} channel/format baselines …")
     done = 0
     lists = {}
 
@@ -117,7 +132,7 @@ def score(v, pool):
 
 def find(query, *, window_days=90, duration="any", order="viewCount", pages=1,
          region=None, language=None, log=print, progress=None):
-    """Search a topic and score every result. Cost: 100 per page + a few units for stats."""
+    """Search a topic and score every result. Cost: 1 search per page + 1-2 units per channel."""
     after = None
     if window_days:
         after = (datetime.now(timezone.utc) - timedelta(days=window_days)).strftime(
@@ -125,7 +140,9 @@ def find(query, *, window_days=90, duration="any", order="viewCount", pages=1,
     ids, token = [], None
     for p in range(pages):
         log(f"Searching {query!r} (page {p + 1})…")
-        res = ytapi.search(query, order=order, published_after=after, duration=duration,
+        # YouTube's own "long" filter means over 20 minutes, so long-form is filtered here instead
+        res = ytapi.search(query, order=order, published_after=after,
+                           duration="short" if duration == "short" else "any",
                            region=region, language=language, page_token=token)
         ids += [it["id"]["videoId"] for it in res.get("items", []) if it.get("id", {}).get("videoId")]
         token = res.get("nextPageToken")
@@ -135,6 +152,8 @@ def find(query, *, window_days=90, duration="any", order="viewCount", pages=1,
              and v.get("live") == "none"]
     if duration == "short":   # API "short" means under 4 min; Shorts are up to 3 min
         cands = [v for v in cands if fmt_of(v) == "short"]
+    elif duration == "long":
+        cands = [v for v in cands if fmt_of(v) == "long"]
     log(f"{len(cands)} videos found")
     pairs = {(v["channel_id"], fmt_of(v)) for v in cands}
     tabs = baselines(pairs, log, progress)
@@ -161,25 +180,19 @@ def find(query, *, window_days=90, duration="any", order="viewCount", pages=1,
     return {"query": query, "videos": cands}
 
 
-def channel_outliers(channel_id, log=print, progress=None):
-    """Every recent video on one channel scored against that channel. A few units only."""
-    pools = baselines({(channel_id, "long"), (channel_id, "short")}, log, progress)
-    pool = list({v["id"]: v for v in pools[(channel_id, "long")] + pools[(channel_id, "short")]}.values())
-    chans = ytapi.channels([channel_id])
-    for v in pool:
-        score(v, pool)
-        v["channel_subs"] = chans.get(channel_id, {}).get("subs")
-    pool = [v for v in pool if v.get("views") is not None and v.get("live") == "none"]
-    pool.sort(key=lambda v: -(v["outlier"] or 0))
-    return {"query": chans.get(channel_id, {}).get("title", channel_id), "videos": pool}
-
-
 def resolve_channel(text):
-    """@handle / URL / UC id -> UC id, via yt-dlp (free)."""
+    """@handle / URL / UC id -> UC id."""
     base = extractor.channel_base(text)
     m = base.rsplit("/", 1)[-1]
     if m.startswith("UC") and len(m) == 24:
         return m
+    if ytapi.has_key():
+        cid = (ytapi.find_channel(forHandle=m) if m.startswith("@")
+               else ytapi.find_channel(forUsername=m) if "/user/" in base else None)
+        if cid:
+            return cid
+        if m.startswith("@"):
+            raise ValueError("Channel not found. Check the handle or URL.")
     hit = ytapi.STORE.get(f"resolve:{base}", 30 * 86400)
     if hit:
         return hit

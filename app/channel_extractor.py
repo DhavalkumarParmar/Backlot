@@ -259,6 +259,8 @@ def _cell(row, key):
     v = row.get(key)
     if key == "date_exact":
         return "yes" if v else "approx."
+    if isinstance(v, str) and v[:1] == "=":
+        return "'" + v  # a title starting with "=" must not run as a formula in Excel
     return "" if v is None else v
 
 

@@ -1,0 +1,17 @@
+import { h, put, btn, head, field, select, full, stat, copy, note } from '../core.js';
+import { get, set } from '../store.js';
+import { adRevenue, DEALS, sponsor } from '../lib/money.js';
+
+const CUR = [['$', 'US dollar ($)'], ['₹', 'Indian rupee (₹)'], ['€', 'Euro (€)'], ['£', 'Pound (£)'], ['A$', 'Australian dollar (A$)'], ['C$', 'Canadian dollar (C$)'], ['R$', 'Real (R$)'], ['¥', 'Yen (¥)']];
+export default function (root) {
+  const M = { cur: '$', views: 80000, rpm: 4, shorts: 200000, shortRpm: 0.05, sv: 15000, lo: 20, hi: 40, mult: Object.fromEntries(DEALS.map(d => [d[0], d[2]])), ...get('money', {}) }, ads = h('div'), deals = h('div');
+  const f = n => M.cur + (n < 100 ? n.toFixed(n < 10 ? 2 : 0) : full(n >= 1000 ? Math.round(n / 10) * 10 : n)), n = (k, step = 1) => h('input', { type: 'number', min: 0, step, value: M[k], oninput: e => { M[k] = +e.target.value; draw(); } });
+  const draw = () => { set('money', { ...M }); const r = adRevenue(M);
+    put(ads, h('div.stats', stat('A month', f(r.total), 'before tax'), stat('A year', f(r.total * 12)), stat('From long videos', f(r.long)), stat('From Shorts', f(r.short))));
+    put(deals, h('div.tbl', h('table', h('thead', h('tr', h('th', 'What the brand gets'), h('th.n', 'Share of rate'), h('th.n', 'Ask for'))), h('tbody', DEALS.map(([k, l]) => { const [a, b] = sponsor(M.sv, M.lo, M.hi, M.mult[k]); return h('tr', h('td', l), h('td.n', h('input', { type: 'number', min: 0, step: 0.05, value: M.mult[k], 'aria-label': `${l} share`, style: { width: '84px', textAlign: 'right' }, onchange: e => { M.mult[k] = +e.target.value; draw(); } })), h('td.n.strong', `${f(a)} – ${f(b)}`)); }))))); };
+  const card = () => `Sponsorship rates\nExpected views per video in the first 30 days: ${full(M.sv)}\n\n${DEALS.map(([k, l]) => { const [a, b] = sponsor(M.sv, M.lo, M.hi, M.mult[k]); return `${l}: ${f(a)} to ${f(b)}`; }).join('\n')}\n\nRates depend on brief, exclusivity and timing.`;
+  root.append(head('Earnings and rates', 'Rough numbers for planning, and a starting point for sponsor talks.', select(CUR, M.cur, v => { M.cur = v; draw(); }, { 'aria-label': 'Currency' })), h('div.stack.l', { style: { gap: '44px' } },
+    h('section.stack', h('h2', 'Ad revenue'), h('div.cols', { style: { '--min': '190px', '--gap': '16px' } }, field('Long video views a month', n('views')), field('RPM for long videos', n('rpm', 0.1), 'What you keep per 1,000 views'), field('Shorts views a month', n('shorts')), field('RPM for Shorts', n('shortRpm', 0.01), 'Usually a few cents')), ads, h('p.small.mute', { style: { maxWidth: '78ch' } }, 'RPM swings a lot by topic, country and season. Yours is in YouTube Studio under Analytics, Revenue. The numbers filled in here are placeholders, not YouTube data.')),
+    h('section.stack', h('div.row', h('h2.grow', 'Sponsorship'), btn('Copy rate card', () => copy(card(), 'Rate card copied'), { icon: 'copy' })), h('div.cols', { style: { '--min': '190px', '--gap': '16px' } }, field('Views a video gets in 30 days', n('sv'), 'Use the middle of your last 10, not your best'), field('Low rate per 1,000 views', n('lo')), field('High rate per 1,000 views', n('hi'), 'Higher for buyers of software, finance or gear')), deals, note('info', 'The rates and shares are starting points you can edit. Ask for more if your viewers match the brand closely, and price exclusivity and ad usage separately. Always tick YouTube\'s paid promotion box.'))));
+  draw();
+}

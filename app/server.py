@@ -1,12 +1,15 @@
-"""YT Toolkit: one local web app for YouTube research.
+"""Local web server: serves the app in ./web and does the work that needs the network.
 
-Tabs: Channel videos (yt-dlp, no key), Keywords and Outliers (YouTube Data API key),
-Settings. Loopback only.
+Loopback only. Endpoints:
+  GET  /api/health, /api/quota, /api/settings, /api/workspace
+  POST /api/settings, /api/jobs, /api/channel, /api/export, /api/cache/clear
+  PUT  /api/workspace/<collection>
 
 Run:  .venv/bin/python app/server.py --open
 """
 import argparse
 import json
+import mimetypes
 import re
 import sys
 import uuid
@@ -14,40 +17,29 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
 sys.path.insert(0, str(ROOT))
 
 import channel_extractor as ex  # noqa: E402
+import datasets  # noqa: E402
 import keywords  # noqa: E402
 import outliers  # noqa: E402
+import workspace  # noqa: E402
 import ytapi  # noqa: E402
 
+# The app's name lives in one file: web/js/brand.js
+BRAND = re.search(r'NAME = "([^"]+)"', (WEB / "js" / "brand.js").read_text()).group(1)
 PORT = 8765
+MAX_BODY = 25_000_000
 LOCK = Lock()
 CH_JOBS, JOBS = {}, {}  # channel-list jobs, research jobs
-
-KEYWORD_COLS = [("keyword", "Keyword"), ("popularity", "Popularity hint"),
-                ("seen", "Seen in expansions"), ("best_rank", "Best autocomplete rank"),
-                ("opportunity", "Opportunity"), ("demand", "Demand"), ("competition", "Competition"),
-                ("median_views_top20", "Median views (top 20)"),
-                ("median_views_per_day_top20", "Median views/day (top 20)"),
-                ("median_subs_top20", "Median subs (top 20)"),
-                ("uploads_last_90d_in_top50", "Uploads last 90d (top 50)"),
-                ("small_channels_with_10k_views_in_top20", "Small channels 10k+ (top 20)")]
-VIDEO_COLS = [("outlier", "Outlier ×"), ("confidence", "Confidence"), ("flags", "Flags"),
-              ("title", "Title"), ("url", "URL"), ("format", "Format"),
-              ("channel_title", "Channel"), ("channel_subs", "Channel subs"),
-              ("views", "Views"), ("baseline_median", "Channel median views"),
-              ("baseline_n", "Baseline videos"), ("vph", "Views/hour"),
-              ("age_days", "Age (days)"), ("published", "Published"),
-              ("duration", "Duration (s)"), ("likes", "Likes"), ("comments", "Comments"),
-              ("tags", "Tags"), ("id", "Video ID"), ("channel_id", "Channel ID")]
-
-# Rough unit cost shown on buttons before you click (cached repeats cost 0)
-COSTS = {"ideas": 0, "analyze": 102, "outliers": 110, "channel": 3}
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+MIME = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+        ".html": "text/html", ".json": "application/json", ".svg": "image/svg+xml",
+        ".woff2": "font/woff2", ".webmanifest": "application/manifest+json"}
 
 
 def clean_error(e):
@@ -66,7 +58,30 @@ def remember(store, job, keep):
             store.pop(old, None)
 
 
-# ---------- channel videos (yt-dlp) ----------
+# ---------- channel videos ----------
+
+def fill_from_api(rows, job, log):
+    missing = 0
+    for i in range(0, len(rows), 50):
+        if job["cancel"].is_set():
+            raise ex.Cancelled()
+        part = rows[i:i + 50]
+        stats = ytapi.videos([r["id"] for r in part])
+        for r in part:
+            v = stats.get(r["id"])
+            if not v:
+                missing += 1
+                r["availability"] = "unavailable"
+                continue
+            r.update(views=v["views"], likes=v["likes"], comments=v["comments"],
+                     publish_date=v["published"][:10], date_exact=True,
+                     duration_seconds=v["duration"], duration=ex.fmt_duration(v["duration"]),
+                     tags=", ".join(v["tags"]), description=v.get("description", ""),
+                     availability="public")
+        job["done"] = min(i + 50, len(rows))
+    job["failed"] = missing
+    log(f"Details read for {len(rows) - missing} videos")
+
 
 def run_channel_job(job):
     def log(msg):
@@ -82,6 +97,10 @@ def run_channel_job(job):
         if job["details"] and rows:
             job["stage"] = "details"
             job["total"] = len(rows)
+            if ytapi.has_key():  # exact numbers for 50 videos per request
+                fill_from_api(rows, job, log)
+                job["stage"] = "done"
+                return
 
             def prog(done, total):
                 job["done"] = done
@@ -109,7 +128,6 @@ def run_job(job):
     s = ytapi.load_settings()
     region = p.get("region") or s["region"]
     lang = p.get("language") or s["language"]
-    before = ytapi.STORE.used_today()[0]
     try:
         k = job["kind"]
         if k == "ideas":
@@ -121,7 +139,7 @@ def run_job(job):
                 prog(i, len(kws))
                 out.append(keywords.analyze(kw.strip(), region, lang, log=log))
                 with LOCK:
-                    job["result"] = {"analyses": out}
+                    job["result"] = {"analyses": list(out)}
             prog(len(kws), len(kws))
         elif k == "outliers":
             job["result"] = outliers.find(
@@ -130,42 +148,26 @@ def run_job(job):
                 pages=max(1, min(int(p.get("pages") or 1), 3)),
                 region=region, language=lang, log=log, progress=prog)
         elif k == "channel":
-            cid = outliers.resolve_channel(p["channel"])
-            job["result"] = outliers.channel_outliers(cid, log=log, progress=prog)
+            job["result"] = datasets.channel(p["channel"], int(p.get("limit") or 100), log=log)
+        elif k == "video":
+            job["result"] = datasets.video(p["video"], log=log)
+        elif k == "comments":
+            job["result"] = datasets.comments(p["video"], int(p.get("limit") or 300),
+                                              p.get("order", "relevance"), log=log)
         job["stage"] = "done"
     except ytapi.ApiError as e:
+        job["reason"] = e.reason
         job["stage"], job["error"] = "error", str(e)
     except Exception as e:
         job["stage"], job["error"] = "error", clean_error(e)
-    job["spent"] = ytapi.STORE.used_today()[0] - before
 
 
-def flat_rows(job, kind):
-    r = job.get("result") or {}
-    if kind == "videos":
-        rows = []
-        for v in r.get("videos", []):
-            v = dict(v)
-            v["url"] = (f"https://www.youtube.com/shorts/{v['id']}" if v.get("format") == "short"
-                        else f"https://www.youtube.com/watch?v={v['id']}")
-            v["flags"] = ", ".join(v.get("flags") or [])
-            v["tags"] = ", ".join(v.get("tags") or [])
-            rows.append(v)
-        return rows, VIDEO_COLS
-    rows = []
-    analyses = {a["keyword"]: a for a in r.get("analyses", [])}
-    for it in r.get("ideas", []) or [{"keyword": k} for k in analyses]:
-        row = dict(it)
-        a = analyses.get(it["keyword"])
-        if a and not a.get("empty"):
-            row.update({k: a[k] for k in ("opportunity", "demand", "competition")})
-            row.update(a["inputs"])
-        rows.append(row)
-    return rows, KEYWORD_COLS
+NEEDS = {"ideas": "seed", "analyze": "keywords", "outliers": "query", "channel": "channel",
+         "video": "video", "comments": "video"}
 
 
 def file_name(text, suffix, fmt):
-    base = re.sub(r"[^\w-]+", "_", (text or "export").lstrip("@"))[:40].strip("_") or "export"
+    base = re.sub(r"[^A-Za-z0-9_-]+", "_", (text or "export").lstrip("@"))[:40].strip("_") or "export"
     return f'attachment; filename="{base}_{suffix}.{fmt}"'
 
 
@@ -187,22 +189,56 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def local_only(self):
+        """Refuse other websites: they could otherwise reach this server through the browser."""
+        ok = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") in ok and (origin is None or origin.split("://")[-1] in ok):
+            return True
+        self.send(403, {"error": "Forbidden"})
+        return False
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            raise ValueError("That's too large to save.")
+        data = json.loads(self.rfile.read(n) or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("Bad request")
+        return data
+
+    def static(self, path):
+        f = (WEB / unquote(path).lstrip("/")).resolve()
+        if path == "/":
+            f = WEB / "index.html"
+        if not f.is_relative_to(WEB) or not f.is_file():
+            return self.send(404, {"error": "Not found"})
+        ctype = MIME.get(f.suffix) or mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype.endswith("json"):
+            ctype += "; charset=utf-8"
+        self.send(200, f.read_bytes(), ctype)
+
     # ----- GET -----
     def do_GET(self):
+        if not self.local_only():
+            return
         u = urlsplit(self.path)
         q = parse_qs(u.query)
-        if u.path == "/":
-            return self.send(200, (ROOT / "web" / "index.html").read_bytes(),
-                             "text/html; charset=utf-8")
+        if not u.path.startswith("/api/"):
+            return self.static(u.path)
         if u.path == "/api/health":
-            return self.send(200, {"app": "yt toolkit"})
+            return self.send(200, {"app": BRAND})
         if u.path == "/api/quota":
-            return self.send(200, {**ytapi.quota_status(), "costs": COSTS})
+            return self.send(200, ytapi.quota_status())
+        if u.path == "/api/workspace":
+            return self.send(200, workspace.read())
         if u.path == "/api/settings":
             s = ytapi.load_settings()
             k = s.get("api_key") or ""
             return self.send(200, {"region": s["region"], "language": s["language"],
                                    "daily_quota": s["daily_quota"],
+                                   "daily_searches": s["daily_searches"],
+                                   "new": not ytapi.SETTINGS.exists(),
                                    "key_hint": f"…{k[-4:]}" if k else ""})
         m = re.fullmatch(r"/api/channel/([\w-]+)", u.path)
         if m:
@@ -224,23 +260,37 @@ class Handler(BaseHTTPRequestHandler):
                 job = JOBS.get(m.group(1))
                 if not job:
                     return self.send(404, {"error": "No such job"})
-                out = {k: job.get(k) for k in ("kind", "stage", "error", "done", "total",
-                                               "result", "spent")}
+                out = {k: job.get(k) for k in ("kind", "stage", "error", "reason", "done",
+                                               "total", "result")}
                 out["log"] = job["log"][-6:]
             return self.send(200, out)
         self.send(404, {"error": "Not found"})
 
     # ----- POST -----
     def do_POST(self):
-        if self.headers.get("Origin") not in (None, f"http://127.0.0.1:{PORT}",
-                                              f"http://localhost:{PORT}"):
-            return self.send(403, {"error": "Forbidden"})
+        if not self.local_only():
+            return
         u = urlsplit(self.path)
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-        except json.JSONDecodeError:
-            return self.send(400, {"error": "Bad JSON"})
+            body = self.body()
+            return self.post(u, body)
+        except (ValueError, TypeError) as e:  # bad JSON, or a wrong type in a field
+            return self.send(400, {"error": str(e)[:200] or "Bad request"})
 
+    def do_PUT(self):
+        if not self.local_only():
+            return
+        m = re.fullmatch(r"/api/workspace/([a-z]+)", urlsplit(self.path).path)
+        try:
+            body = self.body()
+            if not m or "value" not in body:
+                return self.send(404, {"error": "Not found"})
+            workspace.write(m.group(1), body["value"])
+        except ValueError as e:
+            return self.send(400, {"error": str(e)[:200]})
+        return self.send(200, {"ok": True})
+
+    def post(self, u, body):
         if u.path == "/api/settings":
             return self.save_settings(body)
 
@@ -271,29 +321,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True})
             return self.export_channel(job, body.get("format", "csv"), body.get("ids"))
 
-        # keywords + outliers
+        if u.path == "/api/cache/clear":
+            return self.send(200, {"removed": ytapi.STORE.clear_cache()})
+        if u.path == "/api/export":
+            return self.export_rows(body)
+
+        # research jobs
         if u.path == "/api/jobs":
             kind = body.get("kind")
             p = body.get("params") or {}
-            need = {"ideas": "seed", "analyze": "keywords", "outliers": "query", "channel": "channel"}
-            if kind not in need or not p.get(need[kind]):
+            if kind not in NEEDS or not p.get(NEEDS[kind]):
                 return self.send(400, {"error": "Type something to search first."})
             job = {"id": uuid.uuid4().hex[:12], "kind": kind, "params": p, "stage": "running",
-                   "log": [], "result": None, "done": 0, "total": 0, "spent": 0}
+                   "log": [], "result": None, "done": 0, "total": 0}
             remember(JOBS, job, 30)
             Thread(target=run_job, args=(job,), daemon=True).start()
             return self.send(200, {"id": job["id"]})
-        m = re.fullmatch(r"/api/jobs/([\w-]+)/export", u.path)
-        if m:
-            with LOCK:
-                job = JOBS.get(m.group(1))
-            return self.export_research(job, body)
         self.send(404, {"error": "Not found"})
 
     def save_settings(self, body):
         upd = {k: body[k] for k in ("region", "language") if body.get(k)}
         if body.get("daily_quota"):
             upd["daily_quota"] = max(100, int(body["daily_quota"]))
+        if body.get("daily_searches"):
+            upd["daily_searches"] = max(1, int(body["daily_searches"]))
+        if body.get("remove_key"):
+            upd["api_key"] = ""
         new_key = (body.get("api_key") or "").strip()
         if new_key:
             if not re.fullmatch(r"[\w-]{30,60}", new_key):
@@ -323,36 +376,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, ex.export(ch, rows, fmt), types[fmt],
                   {"Content-Disposition": file_name(ch.get("handle") or ch.get("id"), "videos", fmt)})
 
-    def export_research(self, job, body):
-        if not job or not job.get("result"):
-            return self.send(404, {"error": "Nothing to export yet"})
+    def export_rows(self, body):
+        """Any table on the page: {name, format, columns: [[key, heading]], rows: [{...}]}."""
+        rows = [r for r in body.get("rows") or [] if isinstance(r, dict)]
+        cols = [(str(k), str(h)) for k, h in body.get("columns") or []]
+        if not rows or not cols:
+            return self.send(400, {"error": "Nothing to export yet"})
         fmt = "xlsx" if body.get("format") == "xlsx" else "csv"
-        kind = "videos" if job["kind"] in ("outliers", "channel") else "keywords"
-        rows, cols = flat_rows(job, kind)
-        if kind == "keywords" and isinstance(body.get("rows"), list):
-            rows = body["rows"]  # the page merges ideas with their analyses
-        ids = body.get("ids")
-        if ids:  # keep the table's order and filter
-            key = "id" if kind == "videos" else "keyword"
-            by = {r[key]: r for r in rows}
-            rows = [by[i] for i in ids if i in by]
         data = ex.to_xlsx(rows, cols) if fmt == "xlsx" else ex.to_csv(rows, cols)
-        p = job["params"]
-        name = p.get("seed") or p.get("query") or p.get("channel") or "research"
         self.send(200, data, XLSX if fmt == "xlsx" else "text/csv; charset=utf-8",
-                  {"Content-Disposition": file_name(name, kind, fmt)})
+                  {"Content-Disposition": file_name(body.get("name"), "export", fmt)})
 
 
 def main():
     global PORT
-    p = argparse.ArgumentParser(description="YT Toolkit local web app")
+    p = argparse.ArgumentParser(description=f"{BRAND} local web app")
     p.add_argument("--open", action="store_true", help="open the browser")
     p.add_argument("--port", type=int, default=PORT)
     a = p.parse_args()
     PORT = a.port
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     url = f"http://127.0.0.1:{PORT}"
-    print(f"YT Toolkit running at {url}  (close this window or press Control-C to stop)")
+    print(f"{BRAND} running at {url}  (close this window or press Control-C to stop)")
     if a.open:
         webbrowser.open(url)
     srv.serve_forever()

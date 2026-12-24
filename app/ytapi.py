@@ -1,13 +1,16 @@
 """YouTube Data API v3 client with a local quota meter and response cache.
 
-Quota: Google resets the 10,000 units/day at midnight Pacific Time. Google has no
-"units left" call, so we add up the documented cost of every call we make.
-Cached answers cost nothing. If Google says quotaExceeded, the meter goes to full.
+Quota (since 1 June 2026): searches have their own allowance of 100 calls a day, and every
+other read call shares 10,000 units a day. Both reset at midnight Pacific Time. Google has
+no "what's left" call, so we count every call we make. Cached answers cost nothing. If
+Google says quotaExceeded, that meter goes to full.
+https://developers.google.com/youtube/v3/determine_quota_cost
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 import urllib.error
@@ -23,9 +26,15 @@ DATA = Path(os.environ.get("YT_TOOLKIT_DATA") or Path.home() / ".yt-toolkit")
 DATA.mkdir(parents=True, exist_ok=True)
 SETTINGS = DATA / "settings.json"
 PT = ZoneInfo("America/Los_Angeles")
-API = "https://www.googleapis.com/youtube/v3/"
-COST = {"search": 100, "videos": 1, "channels": 1, "playlistItems": 1, "videoCategories": 1}
-DEFAULTS = {"api_key": "", "daily_quota": 10000, "region": "IN", "language": "en"}
+API = os.environ.get("YT_API_BASE") or "https://www.googleapis.com/youtube/v3/"
+# YouTube's developer policies ask that stored API data is refreshed or deleted after 30 days.
+KEEP_DAYS = 30
+DEFAULTS = {"api_key": "", "daily_quota": 10000, "daily_searches": 100,
+            "region": "US", "language": "en"}
+
+
+def bucket_of(endpoint):
+    return "search" if endpoint == "search" else "units"
 
 
 class ApiError(Exception):
@@ -64,9 +73,12 @@ class Store:
         with self.lock:
             self.db.executescript("""
                 CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, ts REAL, body TEXT);
-                CREATE TABLE IF NOT EXISTS quota (day TEXT PRIMARY KEY, units INTEGER, exhausted INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS usage (day TEXT, bucket TEXT, used INTEGER DEFAULT 0,
+                    exhausted INTEGER DEFAULT 0, PRIMARY KEY (day, bucket));
                 CREATE TABLE IF NOT EXISTS calls (ts REAL, day TEXT, endpoint TEXT, units INTEGER, note TEXT);
             """)
+            self.db.execute("DELETE FROM cache WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
+            self.db.execute("DELETE FROM calls WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
             self.db.commit()
 
     def get(self, key, ttl):
@@ -82,26 +94,33 @@ class Store:
                             (key, time.time(), json.dumps(value, ensure_ascii=False)))
             self.db.commit()
 
-    def spend(self, endpoint, units, note=""):
-        day = pt_day()
+    def clear_cache(self):
         with self.lock:
-            self.db.execute("INSERT INTO quota(day, units) VALUES (?, ?) "
-                            "ON CONFLICT(day) DO UPDATE SET units = units + excluded.units",
-                            (day, units))
+            n = self.db.execute("DELETE FROM cache").rowcount
+            self.db.commit()
+        return n
+
+    def spend(self, endpoint, note=""):
+        """Every call costs 1, from the search allowance or from the shared units."""
+        day, bucket = pt_day(), bucket_of(endpoint)
+        with self.lock:
+            self.db.execute("INSERT INTO usage(day, bucket, used) VALUES (?, ?, 1) "
+                            "ON CONFLICT(day, bucket) DO UPDATE SET used = used + 1", (day, bucket))
             self.db.execute("INSERT INTO calls VALUES (?,?,?,?,?)",
-                            (time.time(), day, endpoint, units, note[:200]))
+                            (time.time(), day, endpoint, 1, note[:200]))
             self.db.commit()
 
-    def mark_exhausted(self):
+    def mark_exhausted(self, bucket):
         with self.lock:
-            self.db.execute("INSERT INTO quota(day, units, exhausted) VALUES (?, 0, 1) "
-                            "ON CONFLICT(day) DO UPDATE SET exhausted = 1", (pt_day(),))
+            self.db.execute("INSERT INTO usage(day, bucket, used, exhausted) VALUES (?, ?, 0, 1) "
+                            "ON CONFLICT(day, bucket) DO UPDATE SET exhausted = 1",
+                            (pt_day(), bucket))
             self.db.commit()
 
-    def used_today(self):
+    def used_today(self, bucket):
         with self.lock:
-            row = self.db.execute("SELECT units, exhausted FROM quota WHERE day=?",
-                                  (pt_day(),)).fetchone()
+            row = self.db.execute("SELECT used, exhausted FROM usage WHERE day=? AND bucket=?",
+                                  (pt_day(), bucket)).fetchone()
         return (row[0], bool(row[1])) if row else (0, False)
 
 
@@ -118,14 +137,21 @@ def reset_at():
 STORE = Store()
 
 
+def _meter(bucket, limit):
+    used, exhausted = STORE.used_today(bucket)
+    return {"limit": limit, "used": limit if exhausted else min(used, limit),
+            "left": 0 if exhausted else max(0, limit - used)}
+
+
 def quota_status():
     s = load_settings()
-    limit = int(s.get("daily_quota") or 10000)
-    used, exhausted = STORE.used_today()
-    left = 0 if exhausted else max(0, limit - used)
-    return {"limit": limit, "used": min(used, limit) if not exhausted else limit, "left": left,
-            "searches_left": left // COST["search"], "exhausted": exhausted,
+    return {"units": _meter("units", int(s.get("daily_quota") or 10000)),
+            "searches": _meter("search", int(s.get("daily_searches") or 100)),
             "resets_at": reset_at(), "has_key": bool(s.get("api_key"))}
+
+
+def has_key():
+    return bool(load_settings().get("api_key"))
 
 
 # ---------- calls ----------
@@ -141,10 +167,10 @@ def _call(endpoint, params, ttl, note=""):
         hit = STORE.get(cache_key, ttl)
         if hit is not None:
             return hit
-    cost = COST[endpoint]
-    st = quota_status()
-    if st["left"] < cost:
-        raise ApiError("Today's API quota is used up. It resets at midnight Pacific Time.",
+    bucket = bucket_of(endpoint)
+    if quota_status()["searches" if bucket == "search" else "units"]["left"] < 1:
+        what = "topic searches are" if bucket == "search" else "API units are"
+        raise ApiError(f"Today's {what} used up. They reset at midnight Pacific Time.",
                        "quotaExceeded")
     url = API + endpoint + "?" + urllib.parse.urlencode({**clean, "key": key})
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -152,7 +178,7 @@ def _call(endpoint, params, ttl, note=""):
         with urllib.request.urlopen(req, timeout=30) as r:
             body = json.loads(r.read())
     except urllib.error.HTTPError as e:
-        STORE.spend(endpoint, cost, f"error {e.code}: {note}")  # failed calls still count
+        STORE.spend(endpoint, f"error {e.code}: {note}")  # failed calls still count
         try:
             err = json.loads(e.read())["error"]
             reason = (err.get("errors") or [{}])[0].get("reason", "")
@@ -160,7 +186,7 @@ def _call(endpoint, params, ttl, note=""):
         except Exception:
             reason, msg = "", str(e)
         if reason in ("quotaExceeded", "dailyLimitExceeded"):
-            STORE.mark_exhausted()
+            STORE.mark_exhausted(bucket)
             raise ApiError("YouTube says today's quota is used up. It resets at midnight "
                            "Pacific Time.", reason)
         if reason in ("keyInvalid", "badRequest") and "API key" in msg:
@@ -168,10 +194,14 @@ def _call(endpoint, params, ttl, note=""):
         if reason in ("accessNotConfigured", "SERVICE_DISABLED") or "has not been used" in msg:
             raise ApiError("YouTube Data API v3 isn't enabled for this key's project. Enable it "
                            "in Google Cloud Console → APIs & Services → Library.", reason)
-        raise ApiError(f"YouTube API error: {msg}", reason)
+        if reason == "commentsDisabled":
+            raise ApiError("Comments are turned off on that video.", reason)
+        if reason in ("videoNotFound", "playlistNotFound", "channelNotFound"):
+            raise ApiError("YouTube couldn't find that. Check the link.", reason)
+        raise ApiError(f"YouTube API error: {re.sub('<[^>]+>', '', msg)}", reason)
     except urllib.error.URLError as e:
         raise ApiError(f"Couldn't reach YouTube: {e.reason}", "network")
-    STORE.spend(endpoint, cost, note)
+    STORE.spend(endpoint, note)
     if ttl:
         STORE.put(cache_key, body)
     return body
@@ -233,6 +263,54 @@ def channels(ids):
     return out
 
 
+def find_channel(**by):
+    """by: id=, forHandle= or forUsername=. 1 unit, cached 30 days. Returns a channel ID or None."""
+    body = _call("channels", {"part": "id", **by}, ttl=KEEP_DAYS * 86400, note=f"find {by}")
+    items = body.get("items") or []
+    return items[0]["id"] if items else None
+
+
+def uploads(channel_id, limit=100, shelf=None):
+    """Newest upload IDs through the channel's uploads playlist: 1 unit per 50, cached 3 h.
+
+    shelf "UULF" (long-form) or "UUSH" (Shorts) reads that format only. Those two playlist
+    prefixes work but aren't in Google's docs, so callers fall back to the full list.
+    """
+    ids, token = [], None
+    playlist = (shelf or "UU") + channel_id[2:]
+    while len(ids) < limit:
+        body = _call("playlistItems", {"part": "contentDetails", "playlistId": playlist,
+                                       "maxResults": 50, "pageToken": token},
+                     ttl=3 * 3600, note=f"uploads {playlist}")
+        ids += [it["contentDetails"]["videoId"] for it in body.get("items", [])]
+        token = body.get("nextPageToken")
+        if not token:
+            break
+    return ids[:limit]
+
+
+def comments(video_id, limit=300, order="relevance", log=print):
+    """Top-level comments, 1 unit per 100. Commenter names are not kept."""
+    out, token = [], None
+    while len(out) < limit:
+        body = _call("commentThreads", {"part": "snippet", "videoId": video_id, "order": order,
+                                        "maxResults": 100, "textFormat": "plainText",
+                                        "pageToken": token}, ttl=6 * 3600,
+                     note=f"comments {video_id}")
+        for it in body.get("items", []):
+            t = it["snippet"]
+            c = t["topLevelComment"]["snippet"]
+            out.append({"id": it["id"], "text": c.get("textDisplay") or "",
+                        "likes": _int(c.get("likeCount")) or 0,
+                        "replies": _int(t.get("totalReplyCount")) or 0,
+                        "published": c.get("publishedAt", "")})
+        log(f"{len(out)} comments read")
+        token = body.get("nextPageToken")
+        if not token:
+            break
+    return out[:limit]
+
+
 def test_key():
     """1 unit. Raises ApiError if the key or project is not usable."""
     _call("videos", {"part": "id", "id": "jNQXAC9IVRw"}, ttl=0, note="key test")
@@ -274,6 +352,7 @@ def slim_video(it):
         "duration": iso_duration(cd.get("duration")), "views": _int(st.get("viewCount")),
         "likes": _int(st.get("likeCount")), "comments": _int(st.get("commentCount")),
         "tags": sn.get("tags", []), "thumb": thumb,
+        "description": sn.get("description", ""),
         "live": sn.get("liveBroadcastContent", "none"),
         "lang": sn.get("defaultAudioLanguage") or sn.get("defaultLanguage") or "",
     }
