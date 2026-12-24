@@ -21,8 +21,6 @@ export async function refresh(watch, onstep) {
 }
 export default function (root) {
   const box = h('div'), res = h('div');
-  // stored statistics older than 30 days are dropped, as YouTube's developer policies ask
-  const old = get('watch', []); if (old.some(w => w.at && Date.now() - w.at > 30 * 86400000)) set('watch', old.map(w => w.at && Date.now() - w.at > 30 * 86400000 ? { id: w.id, title: w.title, handle: w.handle, thumb: w.thumb } : w));
   const update = async (only) => { const b = busy(); put(box, b); const w = get('watch', []); const r = await refresh(w, (t, i, n) => b.update(`Checking ${t}…`, i, n)); put(box, r.errors.length > 0 && note('warn', r.errors.map(e => h('div', e)))); if (root.isConnected) show(); };
   const addCh = async v => { const b = busy(); put(box, b); b.update('Finding the channel…'); try { const r = await run('channel', { channel: v, limit: 60 }), c = r.channel, w = get('watch', []); if (w.some(x => x.id === c.id)) { put(box); return toast('Already on your watchlist'); } set('watch', [...w, { id: c.id, title: c.title, handle: c.handle, thumb: c.thumb }]); form.input.value = ''; await update(); } catch (e) { put(box, note('bad', e.message)); } };
   const form = searchForm({ placeholder: 'Channel link or @handle', button: 'Watch channel', onsubmit: addCh });

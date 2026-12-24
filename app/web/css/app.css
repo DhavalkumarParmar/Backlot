@@ -67,7 +67,7 @@ label.c{display:inline-flex;align-items:center;gap:8px;cursor:pointer}
 .find{background:#ffffff12;border:0;color:var(--side-mute);width:100%;justify-content:flex-start;margin-bottom:8px;font-weight:500}.find:hover:not(:disabled){background:#ffffff1f;color:#fff}.find kbd{margin-left:auto;flex:none;white-space:nowrap;border-color:#ffffff30}
 .side nav{display:grid;gap:1px}
 .side h4{font:600 13px/1 var(--text);color:var(--side-mute);margin:12px 10px 5px}
-.side nav a{display:flex;align-items:center;gap:10px;padding:4px 10px;border-radius:8px;text-decoration:none;color:var(--side-ink);font-weight:500;font-size:14.5px;min-height:30px}
+.side nav a{display:flex;align-items:center;gap:10px;padding:3px 10px;border-radius:8px;text-decoration:none;color:var(--side-ink);font-weight:500;font-size:14.5px;min-height:28px}
 .side nav a:hover{background:#ffffff12}.side nav a[aria-current]{background:var(--side-on);color:#fff;font-weight:650}.side nav a[aria-current] svg{color:var(--key)}
 .side nav svg{opacity:.85}
 .side .foot{margin-top:auto;position:sticky;bottom:-14px;background:var(--side);padding:10px 4px 12px;display:grid;gap:8px}

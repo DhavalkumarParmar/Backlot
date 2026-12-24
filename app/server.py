@@ -34,6 +34,10 @@ import ytapi  # noqa: E402
 BRAND = re.search(r'NAME = "([^"]+)"', (WEB / "js" / "brand.js").read_text()).group(1)
 PORT = 8765
 MAX_BODY = 25_000_000
+# Only this app's own scripts may run; pictures may also come from YouTube's image hosts.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; "
+       "base-uri 'none'; frame-ancestors 'none'; connect-src 'self'; img-src 'self' data: blob: "
+       "https://*.ytimg.com https://*.ggpht.com https://*.googleusercontent.com")
 LOCK = Lock()
 CH_JOBS, JOBS = {}, {}  # channel-list jobs, research jobs
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -216,7 +220,8 @@ class Handler(BaseHTTPRequestHandler):
         ctype = MIME.get(f.suffix) or mimetypes.guess_type(f.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype.endswith("json"):
             ctype += "; charset=utf-8"
-        self.send(200, f.read_bytes(), ctype)
+        self.send(200, f.read_bytes(), ctype, {"Content-Security-Policy": CSP,
+                                                "X-Content-Type-Options": "nosniff"})
 
     # ----- GET -----
     def do_GET(self):

@@ -1,6 +1,7 @@
 // The creator's own work. Kept in the browser and, when the app's server is running, saved to a
 // file on this computer too, so clearing the browser loses nothing. Sample mode never touches it.
 import { uid } from './core.js';
+const OLD = 30 * 86400000;
 const listeners = new Map(), mem = {}, waiting = new Map();
 let server = false, space = 'w:';
 
@@ -16,6 +17,11 @@ export async function initStore({ hasServer, sample }) {
     for (const [k, v] of Object.entries(saved)) if (!unsent.includes(k)) { mem[k] = v; ls.set(space + k, v); }
     for (const k of unsent) if (ls.get(space + k) != null) push(k, ls.get(space + k));
   } catch { /* offline: the browser copy still works */ }
+}
+/** YouTube's developer policies ask for stored statistics to be refreshed or dropped in 30 days. */
+export function dropOldStats() {
+  const w = get('watch', []), old = x => x.at && Date.now() - x.at > OLD;
+  if (w.some(old)) set('watch', w.map(x => old(x) ? { id: x.id, title: x.title, handle: x.handle, thumb: x.thumb } : x));
 }
 export function get(k, dflt) {
   if (mem[k] === undefined) mem[k] = ls.get(space + k) ?? undefined;

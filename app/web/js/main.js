@@ -1,15 +1,14 @@
 // Shell: sidebar, routing, command palette, theme.
 import { NAME, TAGLINE } from './brand.js';
 import { h, put, $, icon, btn, num, add, toast, debounce } from './core.js';
-import { boot, state, setSample } from './api.js';
-import { initStore, get, STAGES } from './store.js';
+import { boot, state, setSample, theme as saved, setTheme } from './api.js';
+import { initStore, get, dropOldStats, STAGES } from './store.js';
 import { go, kindOf } from './cards.js';
 import { hideTip } from './charts.js';
 import { TOOLS, GROUPS } from './registry.js';
 
 const root = $('#app');
-const theme = () => document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-export function setTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.setItem('theme', t); } catch { /* private mode */ } }
+const theme = () => saved() || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 
 const nav = h('nav', { 'aria-label': 'Tools' }), quota = h('a.quota', { href: '#/settings' }), main = h('main#main', { tabindex: '-1' }), strip = h('div.demo', { hidden: true });
 const brand = () => h('a.brand', { href: '#/home' }, h('img', { src: 'icon.svg', alt: '' }), NAME);
@@ -23,7 +22,7 @@ function drawNav(id) {
 function drawQuota() {
   const q = state.quota; put(quota);
   if (state.sample) return add(quota, [h('div', 'Sample data. No key needed.')]);
-  if (!q || !q.has_key) return add(quota, [h('div', state.server ? 'No API key yet. Some research tools need one.' : 'Research tools need the app\'s server.')]);
+  if (!q || !q.has_key) return add(quota, [h('div', state.server ? 'Add a free API key' : 'Research tools need the app\'s server.')]);
   for (const [l, m, t] of [['Searches left', q.searches, 'Topic searches today'], ['API units left', q.units, 'API units today']]) quota.append(h('div', { title: `${t}: ${m.used} of ${m.limit} used. Resets ${new Date(q.resets_at * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.` }, h('div.row', { style: { justifyContent: 'space-between', gap: 0 } }, l, h('b.tnum', num(m.left))), h('div.bar', h('i', { style: { width: `${100 * m.left / m.limit}%` } }))));
 }
 
@@ -76,6 +75,7 @@ document.addEventListener('savefail', debounce(() => toast('Not saved to disk ye
 
 const sample = await boot();
 await initStore({ hasServer: state.server, sample: state.sample && sample });
+dropOldStats();
 put(root, side, h('div', top, strip, main));
-if (state.sample) { strip.hidden = false; add(strip, [h('span', h('b', 'Sample data.'), ' The channels, videos and numbers are invented.'), state.server ? btn('Use my own', () => setSample(false), { class: 'link' }) : h('span', 'Live research works once the app is installed.')]); }
+if (state.sample) { strip.hidden = false; add(strip, [h('span', h('b', 'Sample data.'), ' The channels, videos and numbers are invented.'), state.server ? btn('Use my own', () => setSample(false), { class: 'link' }) : h('span', 'Live research and file downloads work once the app is installed.')]); }
 drawQuota(); addEventListener('hashchange', route); route();

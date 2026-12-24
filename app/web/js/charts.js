@@ -17,22 +17,32 @@ const text = (x, y, s, o = {}) => h('text', { x, y, ...o }, s);
 export function ticks(lo, hi, n = 4) { if (hi <= lo) hi = lo + 1; const raw = (hi - lo) / n, p = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 2.5, 5, 10].find(m => m * p >= raw) * p, out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toPrecision(12)); return out; }
 function logTicks(lo, hi) { const out = []; for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++) for (const m of [1, 3]) { const v = m * 10 ** e; if (v >= lo && v <= hi) out.push(v); } return out.length > 5 ? out.filter(v => /^1/.test(String(v))) : out; }
 
-/** Every upload as a dot: date across, views up (each step is ten times more). */
-export function uploadsChart(series, { height = 300, onpick } = {}) {
+// With several channels, each also gets its own shape, so colour is never the only difference.
+const SHAPES = ['M0-5a5 5 0 100 10a5 5 0 000-10z', 'M-4.6-4.6h9.2v9.2h-9.2z', 'M0-6L5.8 4.6H-5.8z', 'M0-6.4L6.4 0 0 6.4-6.4 0z', 'M-2-6h4v4h4v4h-4v4h-4v-4h-4v-4h4z'];
+export const seriesMark = (i, color) => h('svg', { viewBox: '-7 -7 14 14', width: 14, height: 14, 'aria-hidden': 'true' }, h('path', { d: SHAPES[i], fill: color }));
+
+/** Every upload as a dot: date across, views up on a log scale. byOrder spaces uploads evenly
+ *  instead, for listings whose dates are only approximate. */
+export function uploadsChart(series, { height = 300, onpick, byOrder = false } = {}) {
+  if (byOrder) series = series.map(s => { const p = [...s.points].filter(p => p.published).sort((a, b) => b.published.localeCompare(a.published)); return { ...s, points: p.map((x, i) => ({ ...x, at: -i })) }; });
+  const when = p => byOrder ? p.at : Date.parse(p.published);
   const all = series.flatMap(s => s.points.filter(p => p.views > 0 && p.published));
   if (!all.length) return h('p.mute', 'No dated uploads to draw.');
-  const t = all.map(p => Date.parse(p.published)), v = all.map(p => p.views);
-  const t0 = Math.min(...t), t1 = Math.max(...t, t0 + 86400000), v0 = Math.min(...v) * 0.7, v1 = Math.max(...v) * 1.3;
+  const t = all.map(when), v = all.map(p => p.views);
+  const t0 = Math.min(...t), t1 = Math.max(...t, t0 + (byOrder ? 1 : 86400000)), v0 = Math.min(...v) * 0.7, v1 = Math.max(...v) * 1.3;
   return box(height, `Views for each upload. ${all.length} videos, from ${num(Math.min(...v))} to ${num(Math.max(...v))} views.`, (w, H) => {
     const L = 46, R = series.some(s => s.median) ? 66 : 14, B = 26, y = n => 10 + (1 - Math.log(n / v0) / Math.log(v1 / v0)) * (H - B - 14), x = d => L + (d - t0) / (t1 - t0) * (w - L - R - 8) + 4;
     const out = logTicks(v0, v1).flatMap(n => [line(L, y(n), w - R, y(n)), text(L - 8, y(n) + 4, num(n), { 'text-anchor': 'end' })]);
-    const months = (t1 - t0) / 86400000 / 30, step = Math.ceil(months / (w / 110)) || 1, d = new Date(t0); d.setDate(1); d.setHours(0, 0, 0, 0); d.setMonth(d.getMonth() + 1);
-    for (; d <= t1; d.setMonth(d.getMonth() + step)) if (x(+d) < w - R - 20) out.push(text(x(+d), H - 6, d.toLocaleDateString(undefined, months > 14 ? { month: 'short', year: '2-digit' } : { month: 'short' }), { 'text-anchor': 'middle' }));
+    if (byOrder) out.push(text(L, H - 6, 'Older uploads'), text(w - R, H - 6, 'Newest', { 'text-anchor': 'end' }));
+    else {
+      const months = (t1 - t0) / 86400000 / 30, step = Math.ceil(months / (w / 110)) || 1, d = new Date(t0); d.setDate(1); d.setHours(0, 0, 0, 0); d.setMonth(d.getMonth() + 1);
+      for (; d <= t1; d.setMonth(d.getMonth() + step)) if (x(+d) < w - R - 20) out.push(text(x(+d), H - 6, d.toLocaleDateString(undefined, months > 14 ? { month: 'short', year: '2-digit' } : { month: 'short' }), { 'text-anchor': 'middle' }));
+    }
     if (series.length === 1 && series[0].median) out.push(line(L, y(series[0].median), w - R, y(series[0].median), 'ref'), text(w - R + 6, y(series[0].median) - 2, 'Usual'), text(w - R + 6, y(series[0].median) + 13, num(series[0].median), { class: 'lab' }));
     for (const s of series) for (const p of s.points) {
       if (!(p.views > 0) || !p.published) continue;
-      const hot = series.length === 1 && p.outlier >= 2, cx = x(Date.parse(p.published)), cy = y(p.views);
-      out.push(h('g', h('circle', { cx, cy, r: hot ? 6.5 : 5, fill: series.length > 1 ? s.color : hot ? 'var(--key)' : 'var(--line2)', stroke: 'var(--bg)', 'stroke-width': 1.5 }),
+      const hot = series.length === 1 && p.outlier >= 2, cx = x(when(p)), cy = y(p.views);
+      out.push(h('g', series.length > 1 ? h('path', { d: SHAPES[series.indexOf(s)], transform: `translate(${cx} ${cy})`, fill: s.color, stroke: 'var(--bg)', 'stroke-width': 1 }) : h('circle', { cx, cy, r: hot ? 6.5 : 5, fill: hot ? 'var(--key)' : 'var(--line2)', stroke: 'var(--bg)', 'stroke-width': 1.5 }),
         hover(h('circle.hit', { cx, cy, r: 12, onclick: () => onpick?.(p) }), () => [h('b', p.title), `${full(p.views)} views${p.outlier ? `, ${p.outlier.toFixed(1)}× the usual` : ''}`])));
     }
     return out;

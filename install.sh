@@ -1,5 +1,5 @@
 #!/bin/zsh
-# One-time setup for YT Toolkit on a Mac. Safe to run again (it updates yt-dlp).
+# One-time setup for this app on a Mac. Safe to run again (it updates yt-dlp).
 set -e
 cd -- "${0:A:h}"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"

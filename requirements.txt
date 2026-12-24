@@ -1,2 +1,4 @@
 # yt-dlp[default] also installs yt-dlp-ejs, which YouTube now needs (with Node) to list videos.
 yt-dlp[default]>=2026.10.26
+# Windows has no time-zone data of its own; the daily limits reset on Pacific Time.
+tzdata; sys_platform == "win32"

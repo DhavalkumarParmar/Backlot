@@ -6,7 +6,7 @@ const FILLER_START = /^(in this video|welcome|hello|hey guys|my new|a video|here
 const HOOKS = [
   ['a question', /\?|^(how|why|what|when|who|which|can|is|are|does|kya|kaise|kyu)\b/i],
   ['a number', /\d/],
-  ['a contrast', /\b(but|vs\.?|versus|without|instead|not|never|no|don't|until|before|after|only)\b/i],
+  ['a contrast', /\b(more|less|\w{2,}er) than\b|\b(but|vs\.?|versus|without|instead|not|never|no|don't|until|before|after|only)\b/i],
   ['stakes', /\b(worst|dangerous|mistakes?|wrong|lost|broke|fail(ed|s)?|ruin(ed|s)?|warning|stop|secret|hidden|truth|nobody|impossible|risk|kill(ed|s|ing)?|end(ed|s)?)\b/i],
   ['a personal test', /\b(i|we) (tried|tested|spent|built|made|quit|asked|bought|survived|ate|lived|trained|learned|found|went)\b/i],
   ['a promise', /\b(how to|learn|get|save|make|build|grow|fix|guide|explained|in \d+ (minutes?|days?|steps?))\b/i],
@@ -24,8 +24,8 @@ export function checkTitle(title, keyword = '') {
   const list = [
     { id: 'length', label: 'Fits without being cut', ok: n <= 60, warn: n <= 70,
       why: n > 100 ? `${n} characters. YouTube won't accept more than 100.` : n > 60 ? `${n} characters. Phones and suggested videos often cut titles after about 60, so keep the point early.` : n < 20 ? `${n} characters. Short is fine if the thumbnail carries the rest.` : `${n} characters.` },
-    { id: 'hook', label: 'Gives a reason to click', ok: hooks.length >= 1, warn: false,
-      why: hooks.length ? `Uses ${hooks.slice(0, 3).join(', ')}.` : 'No question, number, contrast, stakes, test or promise found. Add one.' },
+    { id: 'hook', label: 'Gives a reason to click', ok: hooks.length >= 1, warn: true,
+      why: hooks.length ? `Uses ${hooks.slice(0, 3).join(', ')}.` : 'No question, number, contrast, stakes, test or promise found. Add one, unless the thumbnail does that job.' },
     { id: 'front', label: 'Starts strong', ok: !FILLER_START.test(t) && !/^[^\p{L}\p{N}“"'(\[]/u.test(t), warn: false,
       why: FILLER_START.test(t) ? 'The first words say nothing about the video. Cut them.' : 'The first words carry meaning.' },
     { id: 'specific', label: 'Specific words', ok: !VAGUE.test(t), warn: true,

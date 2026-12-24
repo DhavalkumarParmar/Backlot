@@ -26,6 +26,11 @@ export async function loadQuota() {
   try { state.quota = await (await fetch('/api/quota')).json(); state.hasKey = state.quota.has_key; } catch { /* keep the last one */ }
   document.dispatchEvent(new CustomEvent('quota'));
 }
+export const theme = () => document.documentElement.dataset.theme || '';
+export function setTheme(t) { // '' follows the device
+  if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+  try { t ? localStorage.setItem('theme', t) : localStorage.removeItem('theme'); } catch { /* private mode */ }
+}
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /** Runs a research job and returns its result. onprogress(message, done, total, partial) */
